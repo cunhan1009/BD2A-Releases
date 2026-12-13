@@ -1,0 +1,119 @@
+name: BD2A release ZIP
+
+on:
+  repository_dispatch:
+    types: [bd2a-mirror-zip-v1]
+  push:
+    branches: [main]
+    paths: [.github/workflows/bd2a-mirror.yml]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bd2a-zip-${{ github.event.client_payload.release_id || 'check' }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'cunhan1009/BD2A-Releases'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify R2 ZIP and attach only to a matching draft on repository dispatch
+        shell: python
+        env:
+          RELEASE_TOKEN: ${{ github.event_name == 'repository_dispatch' && github.token || '' }}
+        run: |
+          import hashlib
+          import http.client
+          import json
+          import os
+          import re
+          import tempfile
+          from contextlib import closing
+          from pathlib import Path
+
+          repo = "cunhan1009/BD2A-Releases"
+          api = f"/repos/{repo}/releases"
+          uploading = os.environ["GITHUB_EVENT_NAME"] == "repository_dispatch"
+          headers = {"User-Agent": "BD2A-Release-Mirror", "Accept": "application/vnd.github+json"}
+          if uploading:
+              headers["Authorization"] = "Bearer " + os.environ["RELEASE_TOKEN"]
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def get_release():
+              with closing(http.client.HTTPSConnection("api.github.com", timeout=30)) as client:
+                  client.request("GET", f"{api}/{release_id}", headers=headers)
+                  response = client.getresponse()
+                  require(response.status == 200, f"Release lookup failed (HTTP {response.status})")
+                  return json.load(response)
+
+          def check_asset(asset, filename, digest, length):
+              require(asset.get("name") == filename and asset.get("state") == "uploaded"
+                      and asset.get("size") == length and asset.get("digest") == "sha256:" + digest,
+                      "Conflicting or incomplete asset; nothing will be replaced")
+
+          def check_draft(release):
+              require(release["id"] == release_id and release["tag_name"] == tag
+                      and release["draft"] is True and release["prerelease"] is False, "Not the requested draft")
+              assets = {item["name"]: item for item in release["assets"]}
+              require(len(assets) == len(release["assets"]) and set(assets) in ({"stable.json"}, {"stable.json", name}),
+                      "Unexpected assets")
+              check_asset(assets["stable.json"], "stable.json", data["stable_sha256"], data["stable_size"])
+              if name in assets:
+                  check_asset(assets[name], name, digest, size)
+                  print("Matching ZIP already attached")
+                  raise SystemExit(0)
+
+          if uploading:
+              data = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["client_payload"]
+              release_id = data["release_id"]
+              require(type(release_id) is int and release_id > 0, "Invalid release ID")
+              tag, size, digest = data["tag"], data["size"], data["sha256"]
+          else:
+              # Installation and manual runs only compare the current public release with R2.
+              release_id = "latest"
+              latest = get_release()
+              tag = latest["tag_name"]
+              asset, = [a for a in latest["assets"] if a["name"].endswith(".zip")]
+              size, digest = asset["size"], asset["digest"].removeprefix("sha256:")
+
+          number = r"(?:0|[1-9][0-9]{0,9})"
+          require(re.fullmatch(rf"v{number}\.{number}\.{number}", tag), "Invalid release tag")
+          require(type(size) is int and 0 < size < 2 ** 31 and re.fullmatch("[0-9a-f]{64}", digest),
+                  "Invalid package identity")
+          name = f"BD2-Assistant-{tag[1:]}-win-x64.zip"
+          if uploading:
+              check_draft(get_release())
+          else:
+              check_asset(asset, name, digest, size)
+
+          # Fixed origin, no credentials or redirects, no extraction or execution.
+          with tempfile.TemporaryFile() as archive:
+              with closing(http.client.HTTPSConnection("updates.bd2a.cc", timeout=90)) as r2:
+                  r2.request("GET", f"/releases/{tag}/{name}", headers={"User-Agent": "BD2A-Release-Mirror"})
+                  response = r2.getresponse()
+                  require(response.status == 200, f"R2 download failed (HTTP {response.status})")
+                  checksum = hashlib.sha256()
+                  while block := response.read(1024 * 1024):
+                      require(archive.tell() + len(block) <= size, "Oversize ZIP")
+                      checksum.update(block)
+                      archive.write(block)
+                  require(archive.tell() == size and checksum.hexdigest() == digest, "R2 ZIP integrity mismatch")
+              print(f"Verified {name} ({size} bytes, SHA-256 {digest})")
+              if uploading:
+                  check_draft(get_release())
+                  archive.seek(0)
+                  with closing(http.client.HTTPSConnection("uploads.github.com", timeout=120)) as client:
+                      client.request("POST", f"{api}/{release_id}/assets?name={name}", body=archive,
+                                     headers={**headers, "Content-Type": "application/zip", "Content-Length": str(size)})
+                      response = client.getresponse()
+                      require(response.status == 201, f"ZIP upload unconfirmed (HTTP {response.status})")
+                      check_asset(json.load(response), name, digest, size)
+                  print("Draft ZIP verified")
