@@ -11,14 +11,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener
+import zipfile
+import zlib
 
 if __package__:
-    from . import distribution as dist
+    from . import cloud_transport as transport, distribution as dist
 else:
+    import cloud_transport as transport
     import distribution as dist
 
 # 来自正式客户端的 BCRYPT_ECCPUBLIC_BLOB。禁止从事件、附件或候选加载信任根。
@@ -57,7 +61,7 @@ def parse(data):
     return value
 
 
-def verified_payload(signed):
+def verified_payload(signed, *, transfer=False):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec, utils
@@ -66,13 +70,17 @@ def verified_payload(signed):
     require(len(envelope) == 3 and envelope["schema_version"] == 1
             and re.fullmatch("[0-9a-f]{128}", envelope["signature_hex"]), "签名封装错误")
     payload = base64.b64decode(envelope["payload_base64"], validate=True)
-    blob = bytes.fromhex(PUBLIC_KEY)
+    trusted = transport.public_key() if transfer else PUBLIC_KEY
+    if transfer:
+        require(trusted not in ("disabled", PUBLIC_KEY), "需要独立传输公钥")
+    blob = bytes.fromhex(trusted)
     require(len(blob) == 72 and blob[:8] == b"ECS1\x20\x00\x00\x00", "更新公钥格式错误")
     key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + blob[8:])
     raw = bytes.fromhex(envelope["signature_hex"])
     signature = utils.encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
     try:
-        key.verify(signature, b"bd2-assistant.update.v1\n" + payload, ec.ECDSA(hashes.SHA256()))
+        domain = transport.DOMAIN if transfer else b"bd2-assistant.update.v1\n"
+        key.verify(signature, domain + payload, ec.ECDSA(hashes.SHA256()))
     except InvalidSignature:
         raise dist.ReleaseError("更新签名无效") from None
     return parse(payload)
@@ -96,8 +104,8 @@ def validate_files(files):
                 and sha(item["sha256"]) and item["url"] == f'{dist.R2}/files/{item["sha256"]}.bin',
                 "文件大小、摘要或下载地址无效")
         total += item["size"]
-    require(total <= 20 << 30 and {"bd2 assistant.exe", "update.exe", "default.ap"} <= names,
-            "安装包缺少必要文件或解压总量过大")
+    require(total <= 20 << 30, "安装包解压总量过大")
+    dist.channel_key(files)
     for name in names:
         require(all(name[:i] not in names for i, c in enumerate(name) if c == "/"), "安装路径存在文件和目录冲突")
 
@@ -127,6 +135,46 @@ def public(url, **options):
     return dist.retry_read(lambda: dist.fetch_public(url, **options))
 
 
+def check_bridge(target_version, *, latest=None, download=public, r2_only=False):
+    signed = download(dist.STABLE)
+    require(digest(signed) == dist.BRIDGE_SHA256, "R2 过渡版稳定入口已变化")
+    payload, _, _ = verify_channel(signed)
+    require(dist.channel_key(payload["files"]) == dist.STABLE_KEY
+            and dist.version_order(payload["version"]) < dist.version_order(target_version), "过渡版布局或版本无效")
+    if not r2_only:
+        require(latest and latest.get("tag_name") == "v" + payload["version"] and latest.get("draft") is False
+                and latest.get("prerelease") is False and download(dist.BACKUP_STABLE) == signed,
+                "GitHub Latest 未保留过渡版")
+
+
+def verify_transport(signed, payload, installed):
+    manifest = verified_payload(signed, transfer=True)
+    records = manifest["objects"]
+    require(len(manifest) == 3 and manifest["schema_version"] == 1
+            and manifest["installed_sha256"] == digest(installed)
+            and type(records) is list and len(records) <= transport.MAX_OBJECTS, "传输清单未绑定候选安装身份")
+    targets = {item["sha256"]: item["size"] for item in payload["files"] if transport.eligible(item)}
+    resources = {item["sha256"] for item in payload["files"] if item["path"].rsplit("/", 1)[-1].lower() == "default.ap"}
+    pairs = set()
+    for item in records:
+        target, base = item["target_sha256"], item["base_sha256"]
+        require(len(item) == 6 and target in targets and target not in resources and sha(item["sha256"])
+                and positive(item["size"]) and item["size"] < targets[target] and (target, base) not in pairs,
+                "传输对象目标、大小或摘要错误")
+        pairs.add((target, base))
+        if item["kind"] == "xz":
+            require(base == "" and type(item["base_size"]) is int and item["base_size"] == 0, "压缩对象基线无效")
+        else:
+            require(item["kind"] == "msdelta" and sha(base) and base != target and base not in resources
+                    and positive(item["base_size"]) and item["base_size"] <= transport.MAX_SIZE, "差分对象基线无效")
+    return records
+
+
+def transport_proof(signed, records):
+    return {"sha256": digest(signed), "objects_verified": len(records),
+            "patches_verified": sum(i["kind"] == "msdelta" for i in records)}
+
+
 class GitHub:
     def __init__(self, token):
         self.token = token
@@ -138,7 +186,8 @@ class GitHub:
                 headers["Authorization"] = "Bearer " + self.token
             if fields:
                 headers["Content-Type"] = "application/json"
-            req = Request(dist.API + "/releases/" + path, headers=headers, method="PATCH" if fields else "GET",
+            url = dist.API + "/releases" + ("" if path.startswith("?") else "/") + path
+            req = Request(url, headers=headers, method="PATCH" if fields else "GET",
                           data=json.dumps(fields).encode() if fields else None)
             try:
                 with build_opener(dist.NoRedirect()).open(req, timeout=45) as response:
@@ -160,6 +209,101 @@ class GitHub:
         dist.github_binary(self.token, f'/releases/assets/{asset["id"]}', output, asset["size"], asset["digest"][7:])
 
 
+def history_candidates(github, target_version):
+    """按数值版本倒序检查全部发行记录，不依赖 API 返回顺序、Latest 或最新一页。"""
+    target = dist.version_order(target_version)
+    candidates = {}
+    page = 1
+    while True:
+        releases = github.request(f"?per_page=100&page={page}")
+        require(isinstance(releases, list) and len(releases) <= 100, "GitHub 历史发行列表无效")
+        for remote in releases:
+            tag = remote.get("tag_name", "")
+            if remote.get("draft") is not False or remote.get("prerelease") is not False or not tag.startswith("v"):
+                continue
+            try:
+                version = dist.version_order(tag[1:])
+            except dist.ReleaseError:
+                continue
+            if version < target:
+                candidates[version] = remote
+        if len(releases) < 100:
+            break
+        page += 1
+    return [candidates[key] for key in sorted(candidates, reverse=True)]
+
+
+def read_history_release(github, remote, directory):
+    assets = {item["name"]: item for item in remote["assets"]}
+    manifest = assets["stable.json"]
+    require(positive(manifest["id"]) and positive(manifest["size"]) and manifest["size"] <= dist.LIMIT
+            and re.fullmatch("sha256:[0-9a-f]{64}", manifest["digest"]), "历史清单元数据无效")
+    output = io.BytesIO()
+    github.download(manifest, output)
+    payload, installed, expected = verify_channel(output.getvalue())
+    dist.release_metadata(remote, "v" + payload["version"], payload["notes"], expected, complete=True)
+    name = next(iter(expected))
+    require(positive(assets[name]["id"]), "历史整包身份无效")
+    size = sum(item["size"] for item in payload["files"]) + expected[name]["size"]
+    require(size + (1 << 30) <= shutil.disk_usage(directory).free, "历史整包超过可用空间")
+    # 使用本地序号，历史版本标签、文件路径、下载 URL 均不参与临时路径构造。
+    archive = directory / "source.zip"
+    with archive.open("x+b") as file:
+        github.download(assets[name], file)
+        file.seek(0)
+        require(archive.stat().st_size == expected[name]["size"]
+                and hashlib.file_digest(file, "sha256").hexdigest() == expected[name]["sha256"], "历史整包摘要错误")
+    return payload, dist.verify_archive(archive, payload, installed, staging=directory)
+
+
+def history(github, version, directory):
+    result = []
+    for index, remote in enumerate(history_candidates(github, version)):
+        staging = directory / f"previous-{index}"
+        staging.mkdir()
+        try:
+            previous, paths = read_history_release(github, remote, staging)
+        except (dist.ReleaseError, KeyError, ValueError, TypeError, zipfile.BadZipFile, zlib.error):
+            print(f'{remote["tag_name"]} 不是可用的已签基线，继续检查更早版本', file=sys.stderr)
+            continue
+        result.append((previous, paths))
+        if len(result) == transport.HISTORY_COUNT:
+            break
+    print("已核验直达差分基线 " + ", ".join(p["version"] for p, _ in result), file=sys.stderr, flush=True)
+    return result
+
+
+def publish_transport(github, store, directory, payload, installed, staged, signer):
+    key = transport.manifest_key(installed)
+    signed, _ = store.current(key)
+    if signed is None:
+        sources = history(github, payload["version"], directory)
+        output = directory / "transport"
+        output.mkdir()
+        signed, paths = transport.generate(payload, installed, staged, sources, output, signer)
+        records = verify_transport(signed, payload, installed)
+        by_hash = {item["sha256"]: item for item in records}
+
+        def upload(sha):
+            store.put_file(f"transport/{sha}.bin", paths[sha], by_hash[sha])
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(upload, by_hash))
+        manifest = output / "manifest.json"
+        manifest.write_bytes(signed)
+        store.put_file(key, manifest, {"size": len(signed), "sha256": digest(signed)})
+    # 同候选续传时复用已签名的不可变清单，不受历史可用性或系统压缩器变化影响。
+    require(public(f"{dist.R2}/{key}") == signed, "传输清单公开回读失败")
+    records = verify_transport(signed, payload, installed)
+
+    def check(item):
+        public(f'{dist.R2}/transport/{item["sha256"]}.bin', expected=item)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(check, records))
+    return transport_proof(signed, records)
+
+
 def check_request(data):
     require(set(data) == {"operation", "tag", "release_id", "stable_sha256", "previous_sha256",
                           "source_commit", "latest_id", "latest_tag"}
@@ -173,8 +317,13 @@ def check_request(data):
         dist.version_order(data["latest_tag"][1:])
 
 
-def check_latest(github, data, *, final=False):
+def check_latest(github, data, *, final=False, modular=False):
     latest = github.request("latest", missing=True)
+    if modular:
+        check_bridge(data["tag"][1:], latest=latest)
+        require((latest["id"], latest["tag_name"]) == (data["latest_id"], data["latest_tag"]),
+                "GitHub Latest 基线已变化")
+        return False
     if latest is not None:
         require(latest["draft"] is False and latest["prerelease"] is False, "Latest 状态不合法")
         if (latest["id"], latest["tag_name"]) == (data["release_id"], data["tag"]):
@@ -187,31 +336,33 @@ def check_latest(github, data, *, final=False):
     return False
 
 
-def check_release(remote, data, payload, assets, *, complete):
+def check_release(remote, data, payload, assets, *, complete, allow_pending=False):
     require(remote["id"] == data["release_id"] and remote["name"] == "BD2A " + data["tag"]
             and remote["target_commitish"] == "main", "发行版 ID、标题或目标不一致")
-    seen = dist.release_metadata(remote, data["tag"], payload["notes"], assets, complete=complete)
+    seen = dist.release_metadata(remote, data["tag"], payload["notes"], assets, complete=complete,
+                                 allow_pending=allow_pending)
     require(seen == set(assets), "草稿附件不完整")
     if complete:
         require(datetime.fromisoformat(remote["published_at"].replace("Z", "+00:00")).utcoffset() is not None,
                 "发行版发布时间无效")
 
 
-def check_primary(store, data, signed):
+def check_primary(store, data, signed, key):
     if store is None:
-        require(public(dist.STABLE) == signed, "补同步只允许 R2 当前签名版本")
+        require(public(f"{dist.R2}/{key}") == signed, "补同步只允许 R2 当前签名版本")
         return signed, None
-    current, etag = store.current()
+    current, etag = store.current(key)
     if current != signed:
         require((digest(current) if current is not None else None) == data["previous_sha256"], "R2 基线已变化")
         if current is not None:
             old, _, _ = verify_channel(current)
-            require(etag and dist.version_order(old["version"]) < dist.version_order(data["tag"][1:]),
+            require(etag and dist.channel_key(old["files"]) == key
+                    and dist.version_order(old["version"]) < dist.version_order(data["tag"][1:]),
                     "R2 禁止同版本替换或降级")
     return current, etag
 
 
-def publish(data, github, store, directory):
+def publish(data, github, store, directory, *, transport_secret=""):
     check_request(data)
     require((store is None) == (data["operation"] == "sync"), "发布模式与存储权限不匹配")
     release_id = str(data["release_id"])
@@ -232,9 +383,14 @@ def publish(data, github, store, directory):
     payload, installed, assets = verify_channel(signed)
     require(tag == "v" + payload["version"] and payload["build_identity"] == data["source_commit"],
             "候选版本或源码身份错误")
-    check_release(remote, data, payload, assets, complete=False)
-    check_latest(github, data)
-    current, etag = check_primary(store, data, signed)
+    key = dist.publication_key(payload["files"])
+    modular = key == dist.MODULAR_KEY
+    signer = transport.signing_key(transport_secret, PUBLIC_KEY) if store else None
+    check_release(remote, data, payload, assets, complete=False, allow_pending=modular)
+    check_latest(github, data, modular=modular)
+    current, etag = check_primary(store, data, signed, key)
+    if modular and not remote["draft"] and not remote["prerelease"]:
+        require(current == signed, "模块版在主入口切换前已公开为正式版")
     name = next(iter(assets))
     archive = directory / "package.zip"
     with archive.open("xb") as file:
@@ -244,6 +400,7 @@ def publish(data, github, store, directory):
                 and hashlib.file_digest(file, "sha256").hexdigest() == assets[name]["sha256"], "整包字节与签名不一致")
     staged = dist.verify_archive(archive, payload, installed, staging=directory)
     print("已验证两层签名、原始 ZIP 和全部安装文件", file=sys.stderr, flush=True)
+    transfer = None
     if store:
         objects = {item["sha256"]: item for item in payload["files"]}
 
@@ -254,43 +411,57 @@ def publish(data, github, store, directory):
             for _ in pool.map(upload, objects.values()):
                 pass
         store.put_file(f"releases/{tag}/{name}", archive, assets[name])
+        if signer:
+            transfer = publish_transport(github, store, directory, payload, installed, staged, signer)
 
     remote = github.request(release_id)
-    check_release(remote, data, payload, assets, complete=False)
-    check_latest(github, data)
-    check_primary(store, data, signed)
+    check_release(remote, data, payload, assets, complete=False, allow_pending=modular)
+    check_latest(github, data, modular=modular)
+    check_primary(store, data, signed, key)
     if remote["draft"]:
-        github.request(release_id, {"draft": False, "make_latest": "false"})
+        # 新客户端通过公开正式发行列表发现模块版。验证前先以预发布状态开放固定标签。
+        github.request(release_id, {"draft": False, "make_latest": "false", "prerelease": modular})
     fixed = "tags/" + tag
-    check_release(github.request(fixed), data, payload, assets, complete=True)
+    check_release(github.request(fixed), data, payload, assets, complete=True, allow_pending=modular)
     dist.verify_downloads(payload, tag, assets, signed, download=public)
     print("已匿名核对固定版本全部文件、双源 ZIP 和 GitHub 清单", file=sys.stderr, flush=True)
     remote = github.request(fixed)
-    check_release(remote, data, payload, assets, complete=True)
-    check_latest(github, data)
+    check_release(remote, data, payload, assets, complete=True, allow_pending=modular)
+    check_latest(github, data, modular=modular)
+    if modular and current != signed:
+        require(remote["prerelease"], "模块版匿名核验期间预发布状态被修改")
     if store and current != signed:
         # 最早读取的 ETag 冻结到此处。仅同一签名在途完成时跳过写入。
-        if check_primary(store, data, signed)[0] != signed:
-            store.promote(signed, etag)
+        if check_primary(store, data, signed, key)[0] != signed:
+            store.promote(signed, etag, key)
     if store:
-        require(store.current()[0] == signed, "R2 条件写入待核实")
-    require(public(dist.STABLE) == signed, "R2 公开稳定入口未生效")
-    if not check_latest(github, data):
+        require(store.current(key)[0] == signed, "R2 条件写入待核实")
+    primary = f"{dist.R2}/{key}"
+    require(public(primary) == signed, "R2 公开稳定入口未生效")
+    if modular:
+        check_latest(github, data, modular=True)
+        if remote["prerelease"]:
+            github.request(release_id, {"prerelease": False, "make_latest": "false"})
+    elif not check_latest(github, data):
         github.request(release_id, {"make_latest": "true"})
-    check_latest(github, data, final=True)
+    check_latest(github, data, final=True, modular=modular)
     confirmed = github.request(fixed)
     check_release(confirmed, data, payload, assets, complete=True)
-    require(confirmed["published_at"] == remote["published_at"] and public(dist.STABLE) == signed
-            and public(dist.BACKUP_STABLE) == signed, "双源稳定入口或发布时间不符")
-    return proof(data, assets[name], len(payload["files"]), confirmed["published_at"])
+    if modular:
+        dist.check_discovery(tag, confirmed["id"], public)
+    backup = f"{dist.GITHUB}/releases/download/{tag}/stable.json" if modular else dist.BACKUP_STABLE
+    require(confirmed["published_at"] == remote["published_at"] and public(primary) == signed
+            and public(backup) == signed, "双源稳定入口或发布时间不符")
+    return proof(data, assets[name], len(payload["files"]), confirmed["published_at"], transfer=transfer, key=key)
 
 
-def proof(data, archive, count, published_at):
+def proof(data, archive, count, published_at, *, transfer=None, key=dist.STABLE_KEY):
     return {"schema_version": 1, "status": "published", "repository": dist.REPO, "tag": data["tag"],
             "operation": data["operation"], "release_id": data["release_id"], "source_commit": data["source_commit"],
             "stable_sha256": data["stable_sha256"], "previous_sha256": data["previous_sha256"],
             "zip_size": archive["size"], "zip_sha256": archive["sha256"], "files_verified": count,
-            "published_at": published_at, "fixed_downloads_verified": True, "stable_entries_verified": True}
+            "published_at": published_at, "fixed_downloads_verified": True, "stable_entries_verified": True,
+            "channel": key, "transport": transfer, "bridge_sha256": dist.BRIDGE_SHA256}
 
 
 def audit():
@@ -303,6 +474,21 @@ def audit():
     dist.verify_downloads(payload, tag, assets, signed, download=public)
     require(public(dist.BACKUP_STABLE) == public(dist.STABLE) == signed, "主备签名不一致")
     print(f"{tag} 公开双源只读核验通过")
+    if dist.BRIDGE_SHA256 != "disabled":
+        require(digest(signed) == dist.BRIDGE_SHA256, "过渡版稳定入口配置与实际不符")
+        url = f"{dist.R2}/{dist.MODULAR_KEY}"
+        modular = public(url, allow_missing=True)
+        if modular is not None:
+            payload, _, assets = verify_channel(modular)
+            dist.publication_key(payload["files"])
+            check_bridge(payload["version"], latest=latest)
+            tag = "v" + payload["version"]
+            fixed = GitHub("").request("tags/" + tag)
+            dist.release_metadata(fixed, tag, payload["notes"], assets, complete=True)
+            dist.check_discovery(tag, fixed["id"], public)
+            dist.verify_downloads(payload, tag, assets, modular, download=public)
+            require(public(url) == modular, "模块版稳定入口已变化")
+            print(f"{tag} 公开模块版只读核验通过")
 
 
 def main():
@@ -323,7 +509,8 @@ def main():
                                "access_key_id": os.environ["R2_ACCESS_KEY_ID"],
                                "secret_access_key": os.environ["R2_SECRET_ACCESS_KEY"]})
     with tempfile.TemporaryDirectory() as folder:
-        record = publish(data, github, store, Path(folder))
+        record = publish(data, github, store, Path(folder),
+                         transport_secret=os.environ.pop("TRANSPORT_PRIVATE_KEY", "") if store else "")
     record.update(run_id=int(os.environ["GITHUB_RUN_ID"]), run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
                   workflow_sha=os.environ["GITHUB_SHA"])
     encoded = json.dumps(record, sort_keys=True, indent=2)

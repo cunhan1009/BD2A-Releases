@@ -22,10 +22,14 @@ BUCKET = "bd2a"
 REPO = "cunhan1009/BD2A-Releases"
 GITHUB = "https://github.com/" + REPO
 API = "https://api.github.com/repos/" + REPO
+RELEASE_LIST = API + "/releases?per_page=10"
 UPLOAD = "https://uploads.github.com/repos/" + REPO
 STABLE_KEY = "update/stable.json"
 STABLE = R2 + "/" + STABLE_KEY
 BACKUP_STABLE = GITHUB + "/releases/latest/download/stable.json"
+MODULAR_KEY = "update/modular.json"
+# 第二次发布时才钉住已完成双源核验的过渡版通道摘要。禁止用普通旧版代替。
+BRIDGE_SHA256 = "disabled"
 LIMIT = 1024 * 1024
 AGENT = "BD2Assistant-Release/2"
 
@@ -36,6 +40,34 @@ class ReleaseError(RuntimeError):
 
 class TransientError(ReleaseError):
     """只用于可安全重放的读取操作。"""
+
+
+def channel_key(files):
+    """安装签名内的路径决定发布入口，事件、参数和网络响应均不能指定任意对象名。"""
+    names = {item["path"].lower() for item in files}
+    modular = "resources/default.ap" in names
+    if not {"bd2 assistant.exe", "update.exe"} <= names or ("default.ap" in names) == modular:
+        raise ReleaseError("安装包缺少必要文件或混用资源包路径")
+    for path in names:
+        library = path.startswith(("modules/", "runtime/"))
+        if modular:
+            if (path in {"bd2 assistant.exe", "update.exe", "resources/default.ap"}
+                    or path.startswith(("models/", "licenses/"))
+                    or (library and path.count("/") == 1 and path.endswith(".dll"))):
+                continue
+        elif not library and not path.startswith("resources/"):
+            continue
+        raise ReleaseError("安装包文件布局与更新通道不符")
+    return MODULAR_KEY if modular else STABLE_KEY
+
+
+def publication_key(files):
+    key = channel_key(files)
+    if BRIDGE_SHA256 != "disabled" and not re.fullmatch("[0-9a-f]{64}", BRIDGE_SHA256):
+        raise ReleaseError("过渡版稳定入口摘要配置无效")
+    if (key == MODULAR_KEY) != (BRIDGE_SHA256 != "disabled"):
+        raise ReleaseError("过渡版固定前禁止发布模块版，固定后禁止推进旧通道")
+    return key
 
 
 def retry_read(read):
@@ -68,7 +100,7 @@ class PublicRedirect(HTTPRedirectHandler):
 
 def fetch_public(url: str, *, expected: dict | None = None, allow_missing: bool = False, progress_factory=None) -> bytes | None:
     """无凭据 GET。清单有大小上限；附件按签名长度流式验 SHA-256。"""
-    if not url.startswith((R2 + "/", GITHUB + "/releases/")):
+    if url != RELEASE_LIST and not url.startswith((R2 + "/", GITHUB + "/releases/")):
         raise ReleaseError("公开下载入口不属于发布源")
     try:
         req = Request(url, headers={"User-Agent": AGENT, "Cache-Control": "no-cache"})
@@ -176,11 +208,11 @@ class R2Bucket:
             ),
         )
 
-    def current(self) -> tuple[bytes | None, str | None]:
+    def current(self, key: str = STABLE_KEY) -> tuple[bytes | None, str | None]:
         from botocore.exceptions import ClientError
 
         try:
-            result = self.s3.get_object(Bucket=BUCKET, Key=STABLE_KEY)
+            result = self.s3.get_object(Bucket=BUCKET, Key=key)
         except ClientError as exc:
             if exc.response["Error"]["Code"] in {"NoSuchKey", "404", "NotFound"}:
                 return None, None
@@ -237,14 +269,16 @@ class R2Bucket:
     def upload_body(self, path, record):
         return path.open("rb")
 
-    def promote(self, signed: bytes, etag: str | None) -> None:
+    def promote(self, signed: bytes, etag: str | None, key: str = STABLE_KEY) -> None:
+        if key != (STABLE_KEY if BRIDGE_SHA256 == "disabled" else MODULAR_KEY):
+            raise ReleaseError("拒绝推进非活动的更新通道")
         condition = {"IfMatch": etag} if etag is not None else {"IfNoneMatch": "*"}
         from botocore.exceptions import BotoCoreError, ClientError
 
         try:
             self.s3.put_object(
                 Bucket=BUCKET,
-                Key=STABLE_KEY,
+                Key=key,
                 Body=signed,
                 ContentType="application/json",
                 CacheControl="no-store",
@@ -254,13 +288,16 @@ class R2Bucket:
             raise ReleaseError("R2 条件写入未获确认；重新核对基线后续传原候选") from None
 
 
-def release_metadata(remote: dict, tag: str, notes: str, expected: dict, *, complete: bool) -> set[str]:
+def release_metadata(remote: dict, tag: str, notes: str, expected: dict, *, complete: bool,
+                     allow_pending: bool = False) -> set[str]:
     if (
         not isinstance(remote, dict)
         or type(remote.get("id")) is not int or remote["id"] <= 0
         or remote.get("tag_name") != tag
         or remote.get("body") != notes
-        or remote.get("prerelease") is not False
+        or (remote.get("prerelease") is not False and not (
+            allow_pending and remote.get("prerelease") is True and remote.get("draft") is False
+        ))
         or not isinstance(remote.get("assets"), list)
         or type(remote.get("draft")) is not bool
     ):
@@ -289,6 +326,28 @@ def version_order(value: str) -> tuple[int, ...]:
     if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", value):
         raise ReleaseError("客户端版本号无效")
     return tuple(map(int, value.split(".")))
+
+
+def check_discovery(tag, release_id, download):
+    """使用与过渡版相同的匿名入口确认固定版本已可发现，拒绝被更新的正式版遮盖。"""
+    entries = json.loads(download(RELEASE_LIST))
+    if not isinstance(entries, list) or len(entries) > 10:
+        raise ReleaseError("GitHub 公开发行列表格式无效")
+    found = False
+    for entry in entries:
+        name = entry.get("tag_name", "")
+        if entry.get("prerelease") is not False or entry.get("draft") is not False or not name.startswith("v"):
+            continue
+        try:
+            version = version_order(name[1:])
+        except ReleaseError:
+            continue
+        if version > version_order(tag[1:]):
+            raise ReleaseError("GitHub 公开发行列表已有更高版本")
+        if name == tag and entry["id"] == release_id:
+            found = True
+    if not found:
+        raise ReleaseError("GitHub 公开发行列表尚未显示当前模块版")
 
 
 def verify_downloads(payload: dict, tag: str, assets: dict, signed: bytes, *, r2_only: bool = False, download=fetch_public) -> None:
