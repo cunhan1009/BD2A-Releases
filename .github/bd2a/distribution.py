@@ -28,8 +28,8 @@ STABLE_KEY = "update/stable.json"
 STABLE = R2 + "/" + STABLE_KEY
 BACKUP_STABLE = GITHUB + "/releases/latest/download/stable.json"
 MODULAR_KEY = "update/modular.json"
-# 第二次发布时才钉住已完成双源核验的过渡版通道摘要。禁止用普通旧版代替。
-BRIDGE_SHA256 = "disabled"
+# v2.0.2 的双源签名清单保留给旧客户端，后续模块版只推进 modular.json。
+BRIDGE_SHA256 = "2329079d834e45214cf0d36782521c60d2ce35e3cd7a2e465011d7adf3ca7790"
 LIMIT = 1024 * 1024
 AGENT = "BD2Assistant-Release/2"
 
