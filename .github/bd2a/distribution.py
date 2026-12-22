@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 import struct
+import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -42,6 +43,44 @@ class TransientError(ReleaseError):
     """只用于可安全重放的读取操作。"""
 
 
+class RateLimitError(TransientError):
+    def __init__(self, message: str, delay: int):
+        super().__init__(message)
+        self.delay = delay
+
+
+def github_api_error(error: HTTPError, operation: str) -> ReleaseError:
+    """只记录限流数字和请求编号，不输出 URL、凭据或响应正文。"""
+    headers = {name.lower(): value.strip() for name, value in (error.headers or {}).items()}
+
+    def number(name):
+        value = headers.get(name, "")
+        return int(value) if re.fullmatch(r"[0-9]{1,12}", value) else None
+
+    remaining = number("x-ratelimit-remaining")
+    reset = number("x-ratelimit-reset")
+    after = number("retry-after")
+    message = f"GitHub {operation}失败（HTTP {error.code}）"
+    for name, value in (("remaining", remaining), ("reset", reset), ("retry-after", after)):
+        if value is not None:
+            message += f" {name}={value}"
+    request_id = headers.get("x-github-request-id", "")
+    if re.fullmatch(r"[A-Za-z0-9:-]{1,80}", request_id):
+        message += f" request-id={request_id}"
+
+    if remaining == 0:
+        if reset is None and after is None:
+            return ReleaseError(message + " 限额耗尽，未提供恢复时间")
+        delay = max(1, after or 0, reset - int(time.time()) + 1 if reset is not None else 0)
+    elif after is not None:
+        delay = max(1, after)
+    elif error.code == 429 or b"secondary rate limit" in error.read(4096).lower():
+        delay = 60
+    else:
+        return ReleaseError(message)
+    return RateLimitError(message, delay)
+
+
 def channel_key(files):
     """安装签名内的路径决定发布入口，事件、参数和网络响应均不能指定任意对象名。"""
     names = {item["path"].lower() for item in files}
@@ -71,12 +110,19 @@ def publication_key(files):
 
 
 def retry_read(read):
+    remaining_wait = 120
     for delay in (2, 5, None):
         try:
             return read()
-        except TransientError:
+        except TransientError as error:
             if delay is None:
                 raise
+            if isinstance(error, RateLimitError):
+                delay = max(delay, error.delay)
+                if delay > remaining_wait:
+                    raise ReleaseError(f"{error} 建议等待 {delay} 秒，超出本次重试预算") from None
+                print(f"{error}，{delay} 秒后重试读取", file=sys.stderr, flush=True)
+            remaining_wait -= delay
             time.sleep(delay)
 
 
@@ -134,6 +180,8 @@ def fetch_public(url: str, *, expected: dict | None = None, allow_missing: bool 
     except HTTPError as exc:
         if allow_missing and exc.code == 404:
             return None
+        if url == RELEASE_LIST and exc.code in (403, 429):
+            raise github_api_error(exc, "匿名查询公开发行列表") from None
         if exc.code in (404, 408, 429, 500, 502, 503, 504):
             raise TransientError(f"公开下载暂不可用（HTTP {exc.code}）") from None
         raise ReleaseError(f"公开下载失败（HTTP {exc.code}）") from None
@@ -163,6 +211,8 @@ def github_binary(token: str, path: str, target, size: int, digest: str) -> None
                     checksum.update(block)
                     target.write(block)
         except HTTPError as exc:
+            if exc.code in (403, 429) and exc.geturl() == req.full_url:
+                raise github_api_error(exc, "下载发行附件或收据") from None
             if exc.code in (408, 429, 500, 502, 503, 504):
                 raise TransientError("GitHub 下载暂不可用") from None
             raise ReleaseError(f"GitHub 下载失败（HTTP {exc.code}）") from None

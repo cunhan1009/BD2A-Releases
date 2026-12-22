@@ -196,7 +196,12 @@ class GitHub:
             except HTTPError as exc:
                 if missing and exc.code == 404:
                     return None
-                if exc.code in (408, 429, 500, 502, 503, 504):
+                if exc.code in (403, 429):
+                    operation = "更新发行信息" if fields else "读取发行信息"
+                    if path == "latest":
+                        operation = "查询 Latest"
+                    raise dist.github_api_error(exc, operation) from None
+                if exc.code in (408, 500, 502, 503, 504):
                     raise dist.TransientError("GitHub 发行接口暂时不可用") from None
                 raise dist.ReleaseError(f"GitHub 发行接口失败（HTTP {exc.code}）") from None
             except (OSError, HTTPException):
@@ -464,12 +469,13 @@ def proof(data, archive, count, published_at, *, transfer=None, key=dist.STABLE_
             "channel": key, "transport": transfer, "bridge_sha256": dist.BRIDGE_SHA256}
 
 
-def audit():
-    """手工或模板变动只复核当前公开版本，不接收候选和凭据。"""
+def audit(token=""):
+    """云端只读令牌仅用于发行元数据，玩家侧发现和下载保持匿名。"""
+    github = GitHub(token)
     signed = public(dist.STABLE)
     payload, _, assets = verify_channel(signed)
     tag = "v" + payload["version"]
-    latest = GitHub("").request("latest")
+    latest = github.request("latest")
     dist.release_metadata(latest, tag, payload["notes"], assets, complete=True)
     dist.verify_downloads(payload, tag, assets, signed, download=public)
     require(public(dist.BACKUP_STABLE) == public(dist.STABLE) == signed, "主备签名不一致")
@@ -483,7 +489,7 @@ def audit():
             dist.publication_key(payload["files"])
             check_bridge(payload["version"], latest=latest)
             tag = "v" + payload["version"]
-            fixed = GitHub("").request("tags/" + tag)
+            fixed = github.request("tags/" + tag)
             dist.release_metadata(fixed, tag, payload["notes"], assets, complete=True)
             dist.check_discovery(tag, fixed["id"], public)
             dist.verify_downloads(payload, tag, assets, modular, download=public)
@@ -495,7 +501,9 @@ def main():
     require(os.environ["GITHUB_REPOSITORY"] == dist.REPO and os.environ["GITHUB_REF"] == "refs/heads/main",
             "仅支持指定发行仓库的 main 分支")
     if os.environ["GITHUB_EVENT_NAME"] in {"workflow_dispatch", "push"}:
-        audit()
+        token = os.environ.get("AUDIT_TOKEN", "").strip()
+        require(token, "缺少 GitHub 只读核验令牌")
+        audit(token)
         return
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes(), object_pairs_hook=unique_object)
     require(os.environ["GITHUB_EVENT_NAME"] == "repository_dispatch" and event["action"] == EVENT
